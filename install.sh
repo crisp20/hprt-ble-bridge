@@ -12,9 +12,6 @@ TTY=/dev/tty
 has_tty() { { : < "$TTY"; } 2>/dev/null; }                       # really openable, not just -r
 ask()     { printf '%s ' "$1" > "$TTY"; a=""; read -r a < "$TTY" || true; echo "${a:-$2}"; }
 
-source ./guide.sh
-ask "Press Enter to start." "" >/dev/null
-
 port_of() { "$PB" -c 'Print :EnvironmentVariables:HPRT_PORT' "$1" 2>/dev/null || true; }
 
 # ---- bridge settings: one index per setting ----

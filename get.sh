@@ -32,6 +32,7 @@ SRC=$(find "$WORK" -mindepth 1 -maxdepth 1 -type d | head -n 1)   # GitHub wraps
 cd "$SRC"
 
 source ./guide.sh
+ask "Press Enter to start." "" >/dev/null
 
 # --- 3. optional fresh start --------------------------------------------------------------
 if ls "$HOME"/Library/LaunchAgents/local.hprt-ble-bridge.*.plist >/dev/null 2>&1; then
