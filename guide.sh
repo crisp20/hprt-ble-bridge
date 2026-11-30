@@ -48,7 +48,8 @@ guide() { cat <<'EOF'
        and is the submitted answer if you just press Enter without typing anything.
        The answers are case-insensitive, both y or Y work.
 
-  If a question asks for a duration, you can respond with an unit-suffixed whole number:     250ms     30s     15m
+  If a question asks for a duration, you can respond with an unit-suffixed whole number:
+    e.g. 250ms   30s   15m
     ms = milliseconds   s = seconds   m = minutes   (other units are ignored)
     Unitless amount are assumed to be milliseconds (250 = 250ms).
 
