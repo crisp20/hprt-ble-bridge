@@ -189,9 +189,9 @@ norm_suffix() {  # "d35bt-91de " → "91DE"
   printf '%s' "$1" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]' | sed 's/^D35BT-//'
 }
 valid_suffix() { case "$1" in [0-9A-F][0-9A-F][0-9A-F][0-9A-F]) return 0 ;; esac; return 1; }
-why_invalid() {  # explain in plain words what is wrong with the answer
+why_invalid_suffix() {  # explain in plain words what is wrong with the answer
   if [ -z "$1" ]; then echo "  '<blank>' is not valid: expecting a 4 character long hexidecimal string."
-  elif [ "${#1}" -ne 4 ]; then echo "  '$1' has ${#1} characters: expecting exactly 4 characters."
+  elif [ "${#1}" -ne 4 ]; then echo "  '$1' has ${#1} character(s): expecting exactly 4 characters."
   else echo "  '$1' is not valid: expecting only digits 0-9 and letters A-F."
   fi
 }
@@ -203,12 +203,12 @@ if ! valid_suffix "$SUFFIX"; then
     else echo "invalid printer '$1' (expected 4 characters 0-9 / A-F, e.g. 91DE)" >&2; fi
     exit 2
   fi
-  [ -z "${1:-}" ] || why_invalid "$SUFFIX" > "$TTY"
+  [ -z "${1:-}" ] || why_invalid_suffix "$SUFFIX" > "$TTY"
   echo "Printer name is on the printer's label / self-test page, e.g. D35BT-ABCD → ABCD" > "$TTY"
   while :; do
     SUFFIX="$(norm_suffix "$(ask "Printer (last 4 characters):" "")")"
     valid_suffix "$SUFFIX" && break
-    why_invalid "$SUFFIX" > "$TTY"
+    why_invalid_suffix "$SUFFIX" > "$TTY"
   done
   echo "using suffix: '$SUFFIX'"
 fi
@@ -217,33 +217,57 @@ NAME="D35BT-$SUFFIX"                       # HPRT_NAME is case-sensitive: always
 LABEL="local.hprt-ble-bridge.$SUFFIX"
 PLIST="$AGENTS/$LABEL.plist"
 
-# ---- port: from argument, or suggest (this printer's old port, else the first free 9100+) ----
+# ---- port: suggest, then validate (argument or answer) until usable ----
+OWNPID="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | awk '/^\tpid = / {print $3}' || true)"
+
+why_invalid_port() {  # why_invalid_port PORT → prints why it can't be used; prints nothing if it's fine
+  local p="$1" f pids
+  case "$p" in ''|*[!0-9]*) echo "'$p' is not valid: expecting numbers only, e.g. 9100."; return ;; esac
+  if [ "${#p}" -gt 5 ] || [ "$((10#$p))" -lt 1024 ] || [ "$((10#$p))" -gt 65535 ]; then
+    echo "'$p' is out of range: Use a number from 1024 to 65535, e.g. 9100."; return
+  fi
+  p=$((10#$p))
+  for f in "$AGENTS"/local.hprt-ble-bridge.*.plist; do        # your other printers, even if not running
+    [ -e "$f" ] && [ "$f" != "$PLIST" ] || continue
+    if [ "$(port_of "$f")" = "$p" ]; then
+      f="$(basename "$f" .plist)"; echo "'$p' is already used by your bridge for printer ${f##*.}."; return
+    fi
+  done
+  if nc -z 127.0.0.1 "$p" >/dev/null 2>&1; then               # something is listening (any account)
+    pids="$(lsof -nP -t -iTCP:"$p" -sTCP:LISTEN 2>/dev/null || true)"
+    if [ -n "$OWNPID" ] && [ "$pids" = "$OWNPID" ]; then return; fi   # this printer's own bridge: fine
+    if [ -n "$pids" ]; then
+      echo "'$p' is in use by the program '$(ps -o comm= -p "$(echo "$pids" | head -n 1)" | sed 's#.*/##')'."
+    else
+      echo "'$p' is in use by another program, or by another account logged in on this Mac."
+    fi
+  fi
+}
+
 own=""
 if [ -f "$PLIST" ]; then own="$(port_of "$PLIST")"; fi
-used=" "
-for p in "$AGENTS"/local.hprt-ble-bridge.*.plist; do       # loop, not cat|grep: no pipefail trap
-  [ -e "$p" ] && [ "$p" != "$PLIST" ] || continue
-  used="$used$(port_of "$p") "
-done
 suggest="${own:-9100}"
-if [ -z "$own" ]; then
-  while case "$used" in *" $suggest "*) true ;; *) false ;; esac; do suggest=$((suggest + 1)); done
-fi
+while [ -n "$(why_invalid_port "$suggest")" ] && [ "$suggest" -lt 65535 ]; do suggest=$((suggest + 1)); done
 
-valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
-PORT="${2:-}"
-if [ -z "$PORT" ]; then
-  while :; do
-    if has_tty; then
-      PORT="$(ask "Network Port [$suggest]:" "$suggest")"; 
-    else
-      PORT="$suggest"; 
-    fi
-    valid_port "$PORT" && break
-    echo "  invalid port: '$PORT'"
-  done
-  echo "using port: '$PORT'"
+PORT="$(printf '%s' "${2:-}" | tr -d '[:space:]')"
+why="$( [ -n "$PORT" ] && why_invalid_port "$PORT" || true )"
+if [ -z "$PORT" ] || [ -n "$why" ]; then
+  if ! has_tty; then                                          # no one to ask
+    if [ -z "$PORT" ]; then PORT="$suggest"; why="$(why_invalid_port "$PORT")"; fi
+    [ -z "$why" ] || { echo "port: $why" >&2; exit 2; }
+  else
+    [ -z "$why" ] || echo "  $why" > "$TTY"
+    echo "Each printer needs its own network port. The suggested one is free." > "$TTY"
+    while :; do
+      PORT="$(printf '%s' "$(ask "Port [$suggest]:" "$suggest")" | tr -d '[:space:]')"
+      why="$(why_invalid_port "$PORT")"
+      [ -n "$why" ] || break
+      echo "  $why" > "$TTY"
+    done
+  fi
 fi
+PORT=$((10#$PORT))                                            # "09100" → 9100, so the plist and queue URI match
+echo "using port: $PORT"
 
 UIDN="$(id -u)"
 QUEUE="HPRT_D35BT_$SUFFIX"
