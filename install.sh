@@ -20,16 +20,72 @@ S_KEY=( HPRT_FLOW HPRT_CHUNK HPRT_DELAY_MS HPRT_GAP_MS HPRT_DRAIN_MS HPRT_CHAR H
 S_DEF=( credit    100        20ms          8ms         250ms         ""        1          15m               0            1024 )
 S_TAG=( keep      keep       keep          keep        keep          keep      keep       choice            choice       choice )
 S_HELP=(
-  "flow control: credit | delay | paced"
-  "max bytes per BLE write, 20-100 (over 100 can hang the printer until power-cycled)"
-  "time between writes in delay/paced mode, e.g. 20ms"
-  "time between packets in credit mode, macOS 10.12 only, e.g. 8ms"
-  "wait after the last write before the job counts as done, e.g. 250ms"
-  "write characteristic UUID; empty = auto-detect ('-' clears it)"
-  "1 = merge identical consecutive labels into one CPCL quantity, 0 = off"
-  "keep the Bluetooth link open after a job, e.g. 30s or 15m; 0 = disconnect after every job (use 0 if the printer is shared with another Mac, phone or Chrome)"
-  "1 = log every credit (~11 KB per label, troubleshooting), 0 = normal"
-  "rotate the log at this size in KB (min 16); one .bk copy is kept"
+#HPRT_FLOW
+"$(cat <<EOF
+flow control: credit | delay | paced
+credit:
+  sends <HPRT_CHUNK> sized chunk whenever both bluetooth send queue and printer BLE buffer has room
+  negotiates <HPRT_CHUNK> with printer, automatically fallback to delay mode if cannot negotiate
+  fastest
+delay:
+  sends <HPRT_CHUNK> sized chunk -> wait for acknowledgement -> wait <HPRT_DELAY_MS>
+  slow, but safe
+paced:
+  sends <HPRT_CHUNK> sized chunk -> wait <HPRT_DELAY_MS>
+  no safety check, can loose data if printer falls behind
+EOF
+)"
+#HPRT_CHUNK
+"$(cat <<EOF
+max bytes per BLE write, 20-100 (over 100 can hang the printer until power-cycled)
+only used in delay / paced mode; automatically negotiated in credit mode
+EOF
+)"
+#HPRT_DELAY_MS
+"$(cat <<EOF
+duration between writes, e.g. 20ms
+only used in delay / paced mode
+EOF
+)"
+#HPRT_GAP_MS
+"$(cat <<EOF
+duration between writes, e.g. 8ms
+only used in credit mode @ macOS 10.12 (as the bluetooth send queue does not report when it has room)
+EOF
+)"
+#HPRT_DRAIN_MS
+"$(cat <<EOF
+duration to wait after a write, until another write is received, before reporting the job as done, e.g. 250ms
+ensures the end of job is communicated, otherwise the label may be cut short / not printed at all
+EOF
+)"
+#HPRT_CHAR
+"$(cat <<EOF
+write characteristic UUID; empty = auto-detect ('-' clears it)
+EOF
+)"
+#HPRT_MERGE
+"$(cat <<EOF
+1 = merge identical consecutive labels into one CPCL quantity, 0 = off
+optimizes transfer speed, especially useful for the BLE low bandwidth
+EOF
+)"
+#HPRT_KEEPALIVE_MS
+"$(cat <<EOF
+duration to keep the Bluetooth link open after a job, e.g. 30s or 15m
+0 = disconnect after every job, use 0 if the printer is shared with another device
+EOF
+)"
+#HPRT_VERBOSE
+"$(cat <<EOF
+1 = log every credit (~11 KB per label, troubleshooting), 0 = normal
+EOF
+)"
+#HPRT_LOG_MAX_KB
+"$(cat <<EOF
+rotate the log at this size in KB (min 16); one .bk copy is kept
+EOF
+)"
 )
 S_VAL=()
 
@@ -100,6 +156,7 @@ load_settings() {  # $1 = current (existing plist, else recommended) | recommend
 show_settings() {
   local i k v d tag note
   echo "Bridge settings:"
+  printf '  %-18s %-7s %s\n' "<setting name>" "<value>" "<note>"
   for i in "${!S_KEY[@]}"; do
     k="${S_KEY[$i]}"; v="${S_VAL[$i]}"; d="$(norm "$k" "${S_DEF[$i]}")"
     if [ "${S_TAG[$i]}" = keep ]; then tag="recommended to keep default value"; else tag="user choice - recommended $(disp "$k" "$d")"; fi
@@ -127,18 +184,34 @@ customise() {
   echo > "$TTY"
 }
 
-# ---- printer: from argument, or ask ----
-SUFFIX="${1:-}"
-if [ -z "$SUFFIX" ]; then
-  has_tty || { echo "usage: sh install.sh XXXX [PORT]   (XXXX = last 4 of the printer name)" >&2; exit 2; }
-  echo "Printer name is on the printer's label / self-test page, e.g. D35BT-ABCD → ABCD"
-  SUFFIX="$(ask "Printer (last 4 characters):" "")"
+# ---- printer: from argument, or ask until valid ----
+norm_suffix() {  # "d35bt-91de " → "91DE"
+  printf '%s' "$1" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]' | sed 's/^D35BT-//'
+}
+valid_suffix() { case "$1" in [0-9A-F][0-9A-F][0-9A-F][0-9A-F]) return 0 ;; esac; return 1; }
+why_invalid() {  # explain in plain words what is wrong with the answer
+  if [ -z "$1" ]; then echo "  '<blank>' is not valid: expecting a 4 character long hexidecimal string."
+  elif [ "${#1}" -ne 4 ]; then echo "  '$1' has ${#1} characters: expecting exactly 4 characters."
+  else echo "  '$1' is not valid: expecting only digits 0-9 and letters A-F."
+  fi
+}
+
+SUFFIX="$(norm_suffix "${1:-}")"
+if ! valid_suffix "$SUFFIX"; then
+  if ! has_tty; then
+    if [ -z "${1:-}" ]; then echo "usage: sh install.sh XXXX [PORT]   (XXXX = last 4 of the printer name)" >&2
+    else echo "invalid printer '$1' (expected 4 characters 0-9 / A-F, e.g. 91DE)" >&2; fi
+    exit 2
+  fi
+  [ -z "${1:-}" ] || why_invalid "$SUFFIX" > "$TTY"
+  echo "Printer name is on the printer's label / self-test page, e.g. D35BT-ABCD → ABCD" > "$TTY"
+  while :; do
+    SUFFIX="$(norm_suffix "$(ask "Printer (last 4 characters):" "")")"
+    valid_suffix "$SUFFIX" && break
+    why_invalid "$SUFFIX" > "$TTY"
+  done
+  echo "using suffix: '$SUFFIX'"
 fi
-SUFFIX="$(printf '%s' "$SUFFIX" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]' | sed 's/^D35BT-//')"
-case "$SUFFIX" in
-  [0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
-  *) echo "invalid printer '$SUFFIX' (expected 4 hex characters, e.g. 91DE)" >&2; exit 2 ;;
-esac
 
 NAME="D35BT-$SUFFIX"                       # HPRT_NAME is case-sensitive: always upper case
 LABEL="local.hprt-ble-bridge.$SUFFIX"
@@ -157,11 +230,20 @@ if [ -z "$own" ]; then
   while case "$used" in *" $suggest "*) true ;; *) false ;; esac; do suggest=$((suggest + 1)); done
 fi
 
+valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 PORT="${2:-}"
 if [ -z "$PORT" ]; then
-  if has_tty; then PORT="$(ask "Network Port [$suggest]:" "$suggest")"; else PORT="$suggest"; fi
+  while :; do
+    if has_tty; then
+      PORT="$(ask "Network Port [$suggest]:" "$suggest")"; 
+    else
+      PORT="$suggest"; 
+    fi
+    valid_port "$PORT" && break
+    echo "  invalid port: '$PORT'"
+  done
+  echo "using port: '$PORT'"
 fi
-case "$PORT" in ""|*[!0-9]*) echo "invalid port '$PORT'" >&2; exit 2 ;; esac
 
 UIDN="$(id -u)"
 QUEUE="HPRT_D35BT_$SUFFIX"
@@ -196,12 +278,27 @@ if [ -n "$HOLDERS" ]; then
   exit 1
 fi
 
-echo "== 1/4 build bridge"
+cat <<EOF
+
+======================================================================
+1/4 build bridge
+======================================================================
+
+EOF
+
 mkdir -p "$HOME/bin" "$AGENTS" "$LOGDIR"
 swiftc -O "$SRC/main.swift" -o "$BIN.new" -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$SRC/Info.plist"
 mv -f "$BIN.new" "$BIN"                      # atomic swap: running bridges keep the old copy until restarted
 
-echo "== 2/4 Bluetooth check (one blank label feeds)"
+echo "Binary compiled"
+
+cat <<EOF
+
+======================================================================
+2/4 Bluetooth check (one blank label feeds)
+======================================================================
+
+EOF
 launchctl bootout "gui/$UIDN/$LABEL" 2>/dev/null || true
 sleep 1
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -213,12 +310,24 @@ printf '! 0 200 200 80 1\r\nFORM\r\nPRINT\r\n' > "$PROBE"
 echo "(macOS 10.15+: allow Bluetooth if asked)"
 HPRT_NAME="$NAME" HPRT_FLOW=delay "$BIN" send "$PROBE" || { echo "Probe failed: check the name, power-cycle the printer, close phone apps / other Bluetooth tabs, re-run."; exit 1; }
 
-echo "== 3/4 LaunchAgent $LABEL"
+cat <<EOF
+
+======================================================================
+3/4 LaunchAgent $LABEL
+======================================================================
+
+EOF
+
+
 load_settings current
 show_settings
 if has_tty; then
   while :; do
-    case "$(ask "Use these settings? [A]ccept / [r]ecommended / [e]dit (for the latter two, you can review the new settings before accepting):" a)" in
+    case "$(ask "$(cat <<EOF
+Use these settings? [A]ccept / [r]ecommended / [e]dit
+(for the latter two, you can review the new settings before accepting):
+EOF
+)" a)" in
       [aA]*) break ;;
       [rR]*) load_settings recommended; show_settings ;;
       [eE]*) customise; show_settings ;;
@@ -252,7 +361,13 @@ EOF
 plutil -lint "$PLIST" >/dev/null || { echo "generated plist is invalid: $PLIST" >&2; exit 1; }
 launchctl bootstrap "gui/$UIDN" "$PLIST"
 
-echo "== 4/4 CUPS queue $QUEUE (shared by all accounts)"
+cat <<EOF
+
+======================================================================
+4/4 CUPS queue $QUEUE (shared by all accounts)
+======================================================================
+
+EOF
 if lpstat -v "$QUEUE" 2>/dev/null | grep -q "socket://127.0.0.1:$PORT/?snmp=false\$"; then
   echo "queue already set up"
 else
@@ -274,5 +389,10 @@ for p in "$AGENTS"/local.hprt-ble-bridge.*.plist; do
 done
 
 sleep 2; tail -2 "$LOG" 2>/dev/null || true
-echo "Done. Print to 'HPRT D35BT $SUFFIX (Bluetooth)'."
-echo "Create the 60 x 40 mm paper size (margins 0) and save print settings for this printer."
+
+cat <<EOF
+
+Done. Print to 'HPRT D35BT $SUFFIX (Bluetooth)'.
+Create the corresponding print settings (60mm x 40mm paper size / magins 0) and associate them for this printer.
+
+EOF
